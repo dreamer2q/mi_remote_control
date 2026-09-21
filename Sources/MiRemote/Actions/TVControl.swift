@@ -231,7 +231,16 @@ final class TVControl: @unchecked Sendable {
                 NSLog("[TVControl] \(key.rawValue) 方向没有更多候选控件")
                 return
             }
-            if setFocused(snapshot.nodes[idx]) { refresh() }
+            let target = snapshot.nodes[idx]
+            if setFocused(target) {
+                refresh()
+            } else {
+                // WebKit 网页节点（AXLink 等）实测不接受 AXFocused 写入（回读 false、
+                // 树内焦点不变）。仍把目标记为“虚拟锚点”：后续方向以它的 frame 继续
+                // 导航，OK 走它暴露的 AXPress——网页内链接/按钮可到达可激活，
+                // 代价是这类节点没有视觉焦点高亮（AX 语义层面已闭环）。
+                anchorFrame = target.frame
+            }
         }
 
         /// OK 激活。失败返回 false → 模式退出（激活失败说明树已不可靠）。
