@@ -44,6 +44,14 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // ActionRunner 已切主线程投递
             MainActor.assumeIsolated { center.open(name) }
         }
+        // TV Control（AX 语义导航）：状态即时上屏 + 提示条（键表/原因）；
+        // AppModel 里 0.5s 轮询 isActive 兜底（钩子只保证及时性）。
+        TVControl.onStateChange = { [weak self] active, note in
+            MainActor.assumeIsolated {
+                self?.model.tvControlActive = active
+                self?.overlayCenter?.noteTVControl(isActive: active, note: note)
+            }
+        }
 
         // 服务事件 → 主线程 → AppModel
         wireCallbacks(services: services, levelSink: levelSink)

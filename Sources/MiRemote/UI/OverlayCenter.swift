@@ -178,6 +178,8 @@ final class OverlayCenter {
     private var hintPanel: NSPanel?
     /// profile 切换提示的自增令牌（见 noteProfileSwitch）。
     private var profileHintToken = 0
+    /// TV Control 退出/失败提示的代际令牌：新提示作废在途的自动收起。
+    private var tvNoteToken = 0
     // 列表导航按住加速（gamepad-ux D3）：400ms 起连发，1.5s 后提速
     private var repeatKey: RemoteKey?
     private var repeatTimer: Timer?
@@ -628,6 +630,30 @@ final class OverlayCenter {
         }
         rows.append(("TV", "退出控制模式"))
         return rows
+    }
+
+    // MARK: TV Control 提示
+
+    /// TV Control 进入/退出/失败提示（TVControl.onStateChange 主线程回调）。
+    /// 进入=闪模式键表（保持到退出）；退出/未进入=闪一次原因 3s 自动收起。
+    /// 捕获式浮层打开时不抢提示条。
+    func noteTVControl(isActive: Bool, note: String?) {
+        guard active == nil else { return }
+        tvNoteToken &+= 1
+        if isActive {
+            showHintBar([HintBarCatalog.Hint(keys: [.up, .down, .left, .right], text: "移动焦点"),
+                         HintBarCatalog.Hint(keys: [.ok], text: "激活"),
+                         HintBarCatalog.Hint(keys: [.back], text: "退出")])
+        } else if let note {
+            let token = tvNoteToken
+            showHintBar([HintBarCatalog.Hint(keys: [], text: note)])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, self.tvNoteToken == token, self.active == nil else { return }
+                self.hideHintBar()
+            }
+        } else {
+            hideHintBar()
+        }
     }
 
     // MARK: 按键提示条面板（屏底半透明横条，可点穿；通用页可关，默认开）

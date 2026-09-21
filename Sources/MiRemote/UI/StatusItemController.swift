@@ -86,11 +86,12 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         button.imagePosition = .imageLeading
     }
 
-    /// 6 态：故障红 > 语音 > 鼠标 > 层 > 未连接（降透明度）> 空闲
+    /// 7 态：故障红 > 语音 > 鼠标 > TV Control > 层 > 未连接（降透明度）> 空闲
     private func iconState() -> (tint: NSColor?, dimmed: Bool, desc: String) {
         if model.degraded { return (.systemRed, false, "故障") }
         if model.voiceActive { return (.controlAccentColor, false, "语音中") }
         if model.mouseModeActive { return (.systemGreen, false, "鼠标模式") }
+        if model.tvControlActive { return (.systemIndigo, false, "TV Control") }
         if model.activeLayer != 0 { return (.controlAccentColor, false, modeDisplayName(model.activeLayer)) }
         if !model.connected { return (nil, true, "未连接") }
         return (nil, false, "已连接")
@@ -102,6 +103,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         if model.degraded { parts.append("故障：按键通道异常，打开体检修复") }
         if model.voiceActive { parts.append("录音中") }
         if model.mouseModeActive { parts.append("鼠标模式") }
+        if model.tvControlActive { parts.append("TV Control（AX 语义导航）") }
         if model.activeLayer != 0 {
             parts.append(layerBadgeText(model.activeLayer, frontAppName: model.frontAppNameForBadge))
         }
@@ -277,6 +279,8 @@ struct StatusPanelView: View {
             parts.append(layerBadgeText(model.activeLayer, frontAppName: model.frontAppNameForBadge))
         } else if model.mouseModeActive {
             parts.append("鼠标模式")
+        } else if model.tvControlActive {
+            parts.append("TV Control")
         } else if model.voiceActive {
             parts.append("录音中")
         } else {
@@ -362,6 +366,7 @@ final class FloatingBadgeController {
             texts.append(layerBadgeText(model.activeLayer, frontAppName: model.frontAppNameForBadge))
         }
         if model.mouseModeActive { texts.append("🖱 鼠标模式") }
+        if model.tvControlActive { texts.append("♿️ TV Control") }
         if model.voiceActive { texts.append("🎙 录音中") }
         if !texts.isEmpty {
             show(text: texts.joined(separator: " · "))
