@@ -328,6 +328,15 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
     private var sessionActive = false
     private var sessionSwitchedMic = false
     private var sessionDoubao = false
+    /// 用于让首帧回调与异步 AudioBridge 启动结果只作用于同一会话。
+    private var sessionGeneration = 0
+    /// 以下状态均由 cfgLock 保护：首帧、音频引擎启动、麦克风路由准备好后，才允许触发豆包。
+    private var firstAudioFrameReceived = false
+    private var audioStartCompleted = false
+    private var sessionMicReady = true
+    private var micPreparationScheduled = false
+    private var triggerScheduled = false
+    private var triggerConfig: VoiceTriggerConfig?
 
     /// GUI 状态反馈钩子（ATVV 队列回调）。
     var onConnection: ((Bool, String?) -> Void)?
@@ -375,50 +384,190 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
         restoreWork?.cancel()
         restoreWork = nil
         // 会话锁存：本会话按此刻的配置执行并记录实际做过的操作，
-        // 结束/stop 只按锁存值对称回滚（会话中途改配置不影响本会话清理）。
-        let (wantSwitch, wantDoubao): (Bool, Bool) = {
+        // 结束/stop 只按锁存值对称清理。代际令牌让异步的音频启动回调不会串进新会话。
+        let generation: Int = {
             cfgLock.lock(); defer { cfgLock.unlock() }
+            sessionGeneration &+= 1
             sessionActive = true
-            sessionSwitchedMic = false   // 真正切换后才置位，见 atvvAudioFrame 的 pendingMicSwitch 分支
+            sessionSwitchedMic = false
             sessionDoubao = _doubao
-            return (_switchInput, _doubao)
+            pendingTrigger = _doubao
+            firstAudioFrameReceived = false
+            audioStartCompleted = false
+            sessionMicReady = !_switchInput
+            micPreparationScheduled = false
+            triggerScheduled = false
+            triggerConfig = nil
+            triggered = false
+            return sessionGeneration
         }()
         // 抖动幽灵会话（有 START/STOP 但零音频帧）不做任何有副作用的操作：
         // 麦克风切换和豆包触发一样，等第一个真实音频帧到达再执行——否则遥控器
         // BLE START/STOP 每次抖动都会拿系统默认输入设备开刀一次，Bluetooth 耳机
         // 据此重新协商音频 profile，每次都炸出一下可闻的杂音。
-        pendingMicSwitch = wantSwitch
-        pendingTrigger = wantDoubao
-        cfgLock.lock(); triggered = false; cfgLock.unlock()
         decoder.reset(predictor: 0, stepIndex: 0)
         post.reset()
-        sink.streamStarted(sampleRate: 16000)
+
+        // AudioBridge 的 engine 启动是异步的。触发豆包必须等它完成设备绑定和 start，
+        // 否则第一次会话里豆包可能先打开旧麦克风；即使启动失败也要解除门闩，保留原有
+        // “按键照常触发、日志提示音频不可用”的降级行为。
+        if let readySink = sink as? StreamReadyPCMSink {
+            readySink.streamStarted(sampleRate: 16000) { [weak self] success in
+                self?.audioStreamReady(success, generation: generation)
+            }
+        } else {
+            sink.streamStarted(sampleRate: 16000)
+            audioStreamReady(true, generation: generation)
+        }
     }
 
     private var restoreWork: DispatchWorkItem?
-    private var pendingMicSwitch = false
     private var pendingTrigger = false
     private var triggered = false
+    /// 麦克风切换与触发延时放到独立队列，不能阻塞 ATVV 的音频帧回调。
+    private let voicePreparationQueue = DispatchQueue(
+        label: "com.miremote.voice.prepare", qos: .userInitiated)
+    private static let routeSettleMs = 150
+
+    /// AudioBridge 完成启动后解除音频门闩；回调可能来自 AudioBridge stateQueue。
+    private func audioStreamReady(_ success: Bool, generation: Int) {
+        cfgLock.lock()
+        guard sessionActive, sessionGeneration == generation else {
+            cfgLock.unlock()
+            return
+        }
+        audioStartCompleted = true
+        cfgLock.unlock()
+        log(success
+            ? "BlackHole 音频引擎已就绪，开始准备语音输入"
+            : "AudioBridge 未能启动，仍继续触发豆包（语音音频不可用）")
+        scheduleVoicePreparation()
+    }
+
+    /// 首帧和音频引擎都准备好后才切默认麦克风；这样两套 CoreAudio 路由不会在首启时并发抢设备。
+    private func scheduleVoicePreparation() {
+        cfgLock.lock()
+        guard sessionActive, firstAudioFrameReceived, audioStartCompleted else {
+            cfgLock.unlock()
+            return
+        }
+        let generation = sessionGeneration
+        if !sessionMicReady {
+            guard !micPreparationScheduled else {
+                cfgLock.unlock()
+                return
+            }
+            micPreparationScheduled = true
+            cfgLock.unlock()
+            voicePreparationQueue.async { [weak self] in
+                self?.prepareMicrophoneAndTrigger(generation: generation)
+            }
+            return
+        }
+        guard sessionDoubao, !triggerScheduled else {
+            cfgLock.unlock()
+            return
+        }
+        triggerScheduled = true
+        cfgLock.unlock()
+        voicePreparationQueue.async { [weak self] in
+            self?.fireVoiceTriggerIfCurrent(generation: generation)
+        }
+    }
+
+    /// 在音频引擎完成设备绑定后执行默认输入切换；延时只占用准备队列，不阻塞 BLE 音频回调。
+    private func prepareMicrophoneAndTrigger(generation: Int) {
+        cfgLock.lock()
+        let stillCurrent = sessionActive && sessionGeneration == generation
+        cfgLock.unlock()
+        guard stillCurrent else { return }
+
+        let engaged = DefaultInput.engage(deviceName: micDeviceName)
+        cfgLock.lock()
+        let current = sessionActive && sessionGeneration == generation
+        if current {
+            sessionSwitchedMic = engaged
+            sessionMicReady = true
+        }
+        let shouldTrigger = current && sessionDoubao
+        cfgLock.unlock()
+
+        if !current {
+            // 会话可能在 engage 期间结束。检查与撤销必须和 DefaultInput 的 stateLock 共用，
+            // 否则新会话可能在检查之后开始，再被这次迟到的 restore 切回旧设备。
+            if engaged {
+                _ = DefaultInput.restoreIf {
+                    cfgLock.lock()
+                    defer { cfgLock.unlock() }
+                    return !sessionActive && sessionGeneration == generation
+                }
+            }
+            return
+        }
+        log(engaged
+            ? "默认麦克风 → \(micDeviceName)"
+            : "切换默认麦克风失败（未找到 \(micDeviceName)*，未装虚拟声卡？语音出字不可用，按键功能不受影响）")
+        if engaged { Thread.sleep(forTimeInterval: Double(Self.routeSettleMs) / 1000.0) }
+
+        // DefaultInput.engage 可能让 AUHAL 把 outputNode 切回系统扬声器；
+        // 输入法触发前必须再次确认 PCM 仍然送往 BlackHole。
+        let finish: (Bool) -> Void = { [weak self] _ in
+            guard shouldTrigger else { return }
+            self?.voicePreparationQueue.async {
+                self?.fireVoiceTriggerIfCurrent(generation: generation)
+            }
+        }
+        if let readySink = sink as? StreamReadyPCMSink {
+            readySink.ensureOutputReady(completion: finish)
+        } else if shouldTrigger {
+            fireVoiceTriggerIfCurrent(generation: generation)
+        }
+    }
+
+    /// 在持锁时先把 begin 排入 VoiceTrigger 队列，再释放 cfgLock，保证并发 stop 时 end 不会排在 begin 前面。
+    private func fireVoiceTriggerIfCurrent(generation: Int) {
+        cfgLock.lock()
+        guard sessionActive, sessionGeneration == generation, sessionDoubao, !triggered else {
+            cfgLock.unlock()
+            return
+        }
+        triggered = true
+        VoiceTrigger.begin(config: triggerConfig)
+        cfgLock.unlock()
+    }
 
     func atvvVoiceStopped() {
         log("语音结束")
         onVoiceActive?(false)
-        pendingMicSwitch = false
-        pendingTrigger = false
-        let (didSwitch, didDoubao, didTrigger): (Bool, Bool, Bool) = {
+        let (didSwitch, didDoubao, didTrigger, restoreGeneration): (Bool, Bool, Bool, Int) = {
             cfgLock.lock(); defer { cfgLock.unlock() }
             let r = (sessionSwitchedMic, sessionDoubao, triggered)
+            pendingTrigger = false
+            sessionGeneration &+= 1
+            let restoreGeneration = sessionGeneration
             sessionActive = false
             sessionSwitchedMic = false
             sessionDoubao = false
-            return r
+            firstAudioFrameReceived = false
+            audioStartCompleted = false
+            sessionMicReady = true
+            micPreparationScheduled = false
+            triggerScheduled = false
+            triggerConfig = nil
+            return (r.0, r.1, r.2, restoreGeneration)
         }()
         if didDoubao && didTrigger { VoiceTrigger.end() } // 只有真正触发过才停
         if didSwitch {
-            // 延迟还原麦克风：给识别收尾留 1.2s，期间听到的是 BlackHole 静音而非环境音
-            let work = DispatchWorkItem {
-                DefaultInput.restore()
-                log("默认麦克风已还原")
+            // 延迟还原麦克风：给识别收尾留 1.2s，期间听到的是 BlackHole 静音而非环境音。
+            // 代际校验防止旧会话已经开始执行的 restore 在新会话中途切回旧设备。
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let restored = DefaultInput.restoreIf {
+                    self.cfgLock.lock()
+                    defer { self.cfgLock.unlock() }
+                    return !self.sessionActive && self.sessionGeneration == restoreGeneration
+                }
+                if restored { log("默认麦克风已还原") }
             }
             restoreWork = work
             DispatchQueue.global().asyncAfter(deadline: .now() + 1.2, execute: work)
@@ -432,14 +581,20 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
         let hadPendingMicRestore = restoreWork != nil
         restoreWork?.cancel()
         restoreWork = nil
-        pendingMicSwitch = false
-        pendingTrigger = false
         let (active, didSwitch): (Bool, Bool) = {
             cfgLock.lock(); defer { cfgLock.unlock() }
             let r = (sessionActive, sessionSwitchedMic)
+            pendingTrigger = false
+            sessionGeneration &+= 1
             sessionActive = false
             sessionSwitchedMic = false
             sessionDoubao = false
+            firstAudioFrameReceived = false
+            audioStartCompleted = false
+            sessionMicReady = true
+            micPreparationScheduled = false
+            triggerScheduled = false
+            triggerConfig = nil
             return r
         }()
         if active {
@@ -456,18 +611,30 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
     }
 
     func atvvAudioFrame(_ frame: Data, sync: (predictor: Int16, stepIndex: Int)?) {
-        if pendingMicSwitch {
-            pendingMicSwitch = false
-            let engaged = DefaultInput.engage(deviceName: micDeviceName)
-            cfgLock.lock(); sessionSwitchedMic = engaged; cfgLock.unlock()
-            log(engaged
-                ? "默认麦克风 → \(micDeviceName)"
-                : "切换默认麦克风失败（未找到 \(micDeviceName)*，未装虚拟声卡？语音出字不可用，按键功能不受影响）")
-        }
-        if pendingTrigger {
+        let generation: Int? = {
+            cfgLock.lock(); defer { cfgLock.unlock() }
+            guard sessionActive else { return nil }
+            firstAudioFrameReceived = true
+            return sessionGeneration
+        }()
+        let shouldTrigger: Bool = {
+            cfgLock.lock(); defer { cfgLock.unlock() }
+            let result = pendingTrigger
             pendingTrigger = false
-            cfgLock.lock(); triggered = true; cfgLock.unlock()
-            VoiceTrigger.begin(config: resolveTriggerConfig?())
+            return result
+        }()
+
+        if let generation {
+            if shouldTrigger {
+                let resolved = resolveTriggerConfig?()
+                cfgLock.lock()
+                if sessionActive && sessionGeneration == generation {
+                    triggerConfig = resolved
+                }
+                cfgLock.unlock()
+            }
+            // 这里只排队准备工作；首帧 PCM 继续立即进入 ring，不能为了等设备就阻塞 BLE。
+            scheduleVoicePreparation()
         }
         if let sync {
             decoder.reset(predictor: sync.predictor, stepIndex: sync.stepIndex)

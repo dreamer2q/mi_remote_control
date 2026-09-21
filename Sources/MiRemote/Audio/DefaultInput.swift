@@ -57,6 +57,18 @@ enum DefaultInput {
         return nil
     }
 
+    /// 等待 CoreAudio 的默认输入属性真正切到目标设备。
+    /// AudioObjectSetPropertyData 返回成功只代表请求被接收，首启时路由通知可能稍后才落地；
+    /// 直接在同一时刻触发输入法会让它按旧设备创建录音对象。
+    private static func waitUntilDefault(_ target: AudioDeviceID, timeout: TimeInterval = 0.3) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if currentDefault() == target { return true }
+            usleep(10_000)
+        } while Date() < deadline
+        return currentDefault() == target
+    }
+
     /// 语音开始：默认输入切到 deviceName，记住原设备。已切过则幂等。
     static func engage(deviceName: String) -> Bool {
         stateLock.lock()
@@ -64,8 +76,23 @@ enum DefaultInput {
         guard let target = findInputDevice(named: deviceName) else { return false }
         let cur = currentDefault()
         if cur == target { return true }
-        guard setDefault(target) else { return false }
+        guard setDefault(target), waitUntilDefault(target) else {
+            // 请求已发出但路由未确认时尽量回到原设备，避免留下半切换状态。
+            if let cur { _ = setDefault(cur) }
+            return false
+        }
         if savedDevice == nil { savedDevice = cur }
+        return true
+    }
+
+    /// 仅在 predicate 仍成立时还原原默认输入；检查与还原共用 stateLock，
+    /// 防止新语音会话在检查之后、真正 restore 之前抢先切到 BlackHole。
+    @discardableResult
+    static func restoreIf(_ predicate: () -> Bool) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard predicate() else { return false }
+        restoreLocked()
         return true
     }
 
@@ -73,6 +100,10 @@ enum DefaultInput {
     static func restore() {
         stateLock.lock()
         defer { stateLock.unlock() }
+        restoreLocked()
+    }
+
+    private static func restoreLocked() {
         if let dev = savedDevice { _ = setDefault(dev) }
         savedDevice = nil
     }

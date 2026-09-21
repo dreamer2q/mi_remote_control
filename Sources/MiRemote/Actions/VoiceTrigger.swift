@@ -73,22 +73,50 @@ enum VoiceTrigger {
         return nil
     }
 
+    private static func inputSourceID(_ source: TISInputSource) -> String? {
+        guard let ptr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return nil }
+        return Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+    }
+
+    private static func currentInputSourceID() -> String? {
+        guard let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return nil }
+        return inputSourceID(current)
+    }
+
     private static func switchIMEIfNeeded(_ cfg: VoiceTriggerConfig) {
         guard let prefix = cfg.imeBundlePrefix else { return }
-        let didSwitch = onMain {
+        let result: (targetID: String?, alreadyCurrent: Bool)? = onMain {
             guard let target = findInputSource(bundlePrefix: prefix) else {
                 let hint = "未找到目标输入法（\(prefix)*），跳过切换、触发键照常发送。可在 config.json 的 "
                     + "voiceProfiles.global.imeBundlePrefix 改成你的语音输入法前缀；独立语音 App 设为 null\n"
                 FileHandle.standardError.write(hint.data(using: .utf8)!)
-                return false
+                return nil
             }
             if savedInputSource == nil {
                 savedInputSource = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
             }
-            TISSelectInputSource(target)
-            return true
+            let targetID = inputSourceID(target)
+            let alreadyCurrent = targetID != nil && currentInputSourceID() == targetID
+            if !alreadyCurrent {
+                _ = TISSelectInputSource(target)
+            }
+            return (targetID, alreadyCurrent)
         }
-        if didSwitch { usleep(150_000) } // 在工作队列等待输入法完成切换，不阻塞主线程
+        guard let result else { return }
+
+        // TISSelectInputSource 对冷启动的输入法可能只先发出异步切换请求；
+        // 首次按键若立即发 flagsChanged，豆包还没接管事件会直接丢掉这次录音。
+        if !result.alreadyCurrent, let targetID = result.targetID {
+            let deadline = Date().addingTimeInterval(0.5)
+            while Date() < deadline {
+                let active = onMain { currentInputSourceID() == targetID }
+                if active { break }
+                usleep(20_000)
+            }
+        }
+        // 豆包即使已经是当前输入法，语音服务也可能仍在冷启动；固定 300ms
+        // 再发 flagsChanged，避免音频已经到达 BlackHole 而唤醒事件被豆包丢掉。
+        usleep(300_000)
     }
 
     /// IME 恢复任务的代际令牌：每次 begin 自增，作废前一会话在途的 4s 延迟恢复

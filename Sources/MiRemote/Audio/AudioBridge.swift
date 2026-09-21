@@ -157,11 +157,19 @@ private final class RingBuffer: @unchecked Sendable {
 
 // MARK: - AudioBridge
 
+/// 可报告底层音频引擎已完成启动的 PCM sink。
+/// 语音触发键必须等这个门闩打开后再发给输入法，否则首个会话可能在
+/// BlackHole 尚未真正开始出声时就被豆包打开并绑定了错误的输入路由。
+protocol StreamReadyPCMSink: PCMSink {
+    func streamStarted(sampleRate: Double, completion: @escaping (Bool) -> Void)
+    func ensureOutputReady(completion: @escaping (Bool) -> Void)
+}
+
 /// 把 16kHz Int16 单声道 PCM 实时播放到指定输出设备。
 ///
 /// C1：start/stop 的状态迁移在 @Sendable 闭包里捕获 self，可变状态统一由串行 stateQueue
 /// 串起来（render 回调只碰 ring），因此标注 @unchecked Sendable —— 由 stateQueue 保证隔离。
-final class AudioBridge: PCMSink, @unchecked Sendable {
+final class AudioBridge: StreamReadyPCMSink, @unchecked Sendable {
 
     private let deviceName: String?
     private let engine = AVAudioEngine()
@@ -187,23 +195,73 @@ final class AudioBridge: PCMSink, @unchecked Sendable {
     // MARK: PCMSink
 
     func streamStarted(sampleRate: Double) {
+        streamStarted(sampleRate: sampleRate) { _ in }
+    }
+
+    /// 启动语音输出，并在 outputNode 已绑定且 engine.start() 返回后通知调用方。
+    /// completion 在 stateQueue 上回调；调用方只用它解除后续语音触发门闩，不能在回调里
+    /// 做会阻塞音频状态队列的工作。
+    func streamStarted(sampleRate: Double, completion: @escaping (Bool) -> Void) {
+        // 首帧可能早于 stateQueue 的启动任务到达。清空必须发生在排队前，
+        // 否则 stateQueue 里的 ring.clear() 会把已经写入的首帧一并抹掉。
+        ring.clear()
         stateQueue.async { [self] in
             // S12：新的 start 使任何在途的停机失效（下方 stopped 的后台任务会据 generation 放弃）。
             generation += 1
-            guard !isRunning else { return }
             sourceSampleRate = sampleRate
-            ring.clear()
-            // 若上一次 stop 的后台排空尚未真正停机，引擎仍在运行——直接复用，不重复 attach。
-            if engine.isRunning, sourceNode != nil {
-                isRunning = true
-                NSLog("[AudioBridge] 复用运行中的引擎（取消上一次停机）")
+
+            // 设置系统默认输入设备会让 AUHAL 把 outputNode 切回系统输出；
+            // 不能只看 isRunning 就复用旧引擎，否则后续 PCM 会绕过 BlackHole。
+            if isRunning && needsOutputRebind() {
+                NSLog("[AudioBridge] 复用前发现输出设备已被切走，重建 BlackHole 输出")
+                stopAndDetach()
+                isRunning = false
+            }
+            if isRunning {
+                completion(true)
                 return
             }
+
+            // 若上一次 stop 的排空任务尚未真正停机，引擎仍在运行；只有目标设备仍正确时才复用。
+            if engine.isRunning, sourceNode != nil, !needsOutputRebind() {
+                isRunning = true
+                NSLog("[AudioBridge] 复用运行中的引擎（取消上一次停机）")
+                completion(true)
+                return
+            }
+            if sourceNode != nil { stopAndDetach() }
             do {
                 try start()
                 isRunning = true
+                completion(true)
             } catch {
                 NSLog("[AudioBridge] 启动失败: \(error)")
+                completion(false)
+            }
+        }
+    }
+
+    /// 默认输入切换可能在 engine 启动后重置 AUHAL 的当前设备；重新绑定目标输出并等待完成。
+    func ensureOutputReady(completion: @escaping (Bool) -> Void) {
+        stateQueue.async { [self] in
+            guard isRunning, sourceNode != nil else {
+                completion(false)
+                return
+            }
+            guard needsOutputRebind() else {
+                completion(true)
+                return
+            }
+            NSLog("[AudioBridge] 默认输入切换后重新绑定 BlackHole 输出")
+            stopAndDetach()
+            isRunning = false
+            do {
+                try start()
+                isRunning = true
+                completion(true)
+            } catch {
+                NSLog("[AudioBridge] 重绑定输出设备失败: \(error)")
+                completion(false)
             }
         }
     }
@@ -251,6 +309,36 @@ final class AudioBridge: PCMSink, @unchecked Sendable {
     }
 
     // MARK: 引擎搭建
+
+    /// 读取 outputNode 当前绑定的 AUHAL 设备；系统默认输入切换可能隐式改写它。
+    private func currentOutputDevice() -> AudioDeviceID? {
+        guard let au = engine.outputNode.audioUnit else { return nil }
+        var device = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioUnitGetProperty(
+            au,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &device,
+            &size
+        )
+        return status == noErr && device != 0 ? device : nil
+    }
+
+    private func needsOutputRebind() -> Bool {
+        guard let name = deviceName,
+              let target = CoreAudioDevices.findOutputDevice(namePrefix: name) else { return false }
+        return currentOutputDevice() != target
+    }
+
+    private func stopAndDetach() {
+        engine.stop()
+        if let node = sourceNode {
+            engine.detach(node)
+            sourceNode = nil
+        }
+    }
 
     private func start() throws {
         // S10：先绑定目标输出设备，再读取输出格式——绑定会改变 outputNode 的当前设备，
@@ -417,14 +505,40 @@ final class WAVSink: PCMSink {
 // MARK: - TeeSink（广播）
 
 /// 把 PCM 事件广播到多个 sink。
-final class TeeSink: PCMSink {
+final class TeeSink: StreamReadyPCMSink {
     private let sinks: [PCMSink]
 
     init(_ sinks: [PCMSink]) {
         self.sinks = sinks
     }
 
-    func streamStarted(sampleRate: Double) { sinks.forEach { $0.streamStarted(sampleRate: sampleRate) } }
+    func streamStarted(sampleRate: Double) {
+        sinks.forEach { $0.streamStarted(sampleRate: sampleRate) }
+    }
+
+    func streamStarted(sampleRate: Double, completion: @escaping (Bool) -> Void) {
+        // VoiceBridgeApp 总是把 AudioBridge 放在第一个 sink；其余 sink（WAV/电平表）
+        // 不决定 BlackHole 是否已经可用，只需正常收到 streamStarted。
+        if let index = sinks.firstIndex(where: { $0 is StreamReadyPCMSink }),
+           let readySink = sinks[index] as? StreamReadyPCMSink {
+            for (i, sink) in sinks.enumerated() where i != index {
+                sink.streamStarted(sampleRate: sampleRate)
+            }
+            readySink.streamStarted(sampleRate: sampleRate, completion: completion)
+        } else {
+            sinks.forEach { $0.streamStarted(sampleRate: sampleRate) }
+            completion(true)
+        }
+    }
+
+    func ensureOutputReady(completion: @escaping (Bool) -> Void) {
+        if let readySink = sinks.first(where: { $0 is StreamReadyPCMSink }) as? StreamReadyPCMSink {
+            readySink.ensureOutputReady(completion: completion)
+        } else {
+            completion(true)
+        }
+    }
+
     func write(_ samples: [Int16]) { sinks.forEach { $0.write(samples) } }
     func streamStopped() { sinks.forEach { $0.streamStopped() } }
 }
