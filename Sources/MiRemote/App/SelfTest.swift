@@ -836,6 +836,63 @@ enum SelfTest {
             expect(parsed == .overlay("system_menu"), "overlay JSON 字面量解析")
         } catch { expect(false, "Action.overlay JSON", "\(error)") }
 
+        // ===== v9：TV Control（AX 语义导航）=====
+
+        // v9-1. Action.tv_control JSON 往返 + 字面量解析。
+        do {
+            let back = try JSONDecoder().decode(Action.self, from: JSONEncoder().encode(Action.tvControl))
+            expect(back == .tvControl, "Action.tvControl JSON 往返")
+            let parsed = try JSONDecoder().decode(Action.self, from: Data(#"{"type":"tv_control"}"#.utf8))
+            expect(parsed == .tvControl, "tv_control 字面量解析")
+        } catch { expect(false, "Action.tvControl JSON", "\(error)") }
+
+        // v9-2. profileOptions 可选解码：v8 旧配置（无该字段）不受影响，迁移只升版本号。
+        do {
+            var legacy = defaultConfig()
+            legacy.version = 8
+            legacy.profileOptions = nil
+            let decoded = try JSONDecoder().decode(MappingConfig.self, from: JSONEncoder().encode(legacy))
+            expect(decoded.profileOptions == nil, "v8 配置（无 profileOptions）解码兼容")
+            let migrated = migrateConfigIfNeeded(decoded)
+            // KeyBinding 非 Equatable，绑定不变用 JSON 字节对比；字典编码键序按哈希
+            // 迭代不确定，必须开 sortedKeys 才能字节级可比。
+            let enc = JSONEncoder()
+            enc.outputFormatting = .sortedKeys
+            let migratedBindings = try enc.encode(migrated.profiles)
+            let legacyBindings = try enc.encode(legacy.profiles)
+            expect(migrated.version == MappingConfig.currentVersion
+                   && migratedBindings == legacyBindings,
+                   "v8→v9 迁移只升版本号，不改绑定")
+        } catch { expect(false, "profileOptions v8 兼容", "\(error)") }
+
+        // v9-3. 方向候选纯函数：同排/同列选择、同列重叠优先、禁用跳过、平手偏可聚焦。
+        do {
+            func cand(_ x: CGFloat, _ y: CGFloat, enabled: Bool = true,
+                      focusable: Bool = false) -> TVControl.Candidate {
+                .init(frame: CGRect(x: x, y: y, width: 100, height: 30),
+                      enabled: enabled, focusable: focusable)
+            }
+            let mid = CGRect(x: 200, y: 100, width: 100, height: 30)
+            let row = [cand(0, 100), cand(400, 100), cand(200, 140)]
+            expect(TVControl.nearestCandidate(from: mid, direction: .left, in: row) == 0,
+                   "TV 候选：左选同行左侧控件")
+            expect(TVControl.nearestCandidate(from: mid, direction: .right, in: row) == 1,
+                   "TV 候选：右选同行右侧控件")
+            expect(TVControl.nearestCandidate(from: mid, direction: .down, in: row) == 2,
+                   "TV 候选：下选同列下方控件")
+            expect(TVControl.nearestCandidate(from: mid, direction: .up, in: row) == nil,
+                   "TV 候选：无候选返回 nil")
+            let overlap = [cand(200, 140), cand(360, 140)]
+            expect(TVControl.nearestCandidate(from: mid, direction: .down, in: overlap) == 0,
+                   "TV 候选：同列重叠优先于斜向更近")
+            let disabledSkip = [cand(400, 100, enabled: false), cand(600, 100)]
+            expect(TVControl.nearestCandidate(from: mid, direction: .right, in: disabledSkip) == 1,
+                   "TV 候选：禁用控件跳过")
+            let tie = [cand(200, 140), cand(200, 140, focusable: true)]
+            expect(TVControl.nearestCandidate(from: mid, direction: .down, in: tie) == 1,
+                   "TV 候选：平手偏向可聚焦控件")
+        }
+
         // v2-3. show_desktop 走 Mission Control 系统入口，不依赖用户 Fn/F11 快捷键偏好。
         expect(WorkspaceActions.shortcuts[.showDesktop] == nil,
                "show_desktop 使用直接系统入口而非易失效的 Fn+F11")

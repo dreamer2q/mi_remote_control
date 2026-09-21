@@ -112,6 +112,7 @@ final class ActionRunner: ActionRunning, @unchecked Sendable {
         case .tabJump(let dir, let index):  tabJump(dir: dir, index: index)
         case .focusInput:                   FocusInput.perform()
         case .mouseMode:                    MouseMode.shared.toggle()
+        case .tvControl:                    TVControl.shared.toggle()
         case .macro(let steps):             MacroEngine.shared.run(steps, runner: self)
         case .voice, .layerMomentary, .layerToggle, .none:
             // 这些由 MappingEngine / ATVV 侧处理，ActionRunner 忽略。

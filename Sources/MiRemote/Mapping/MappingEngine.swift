@@ -20,6 +20,9 @@ struct TapRoute: Sendable {
     /// 鼠标模式捕获态：true=方向键吞给引擎（MouseMode.handle 消费为光标移动）。
     /// 引擎快照不维护此位——TapEngine 分流时实时读 MouseMode.shared.isActive 填充。
     var mouseCapture: Bool = false
+    /// TV Control 捕获态：true=方向键吞给引擎（TVControl.handle 消费为 AX 语义焦点移动）。
+    /// 与 mouseCapture 一样由 TapEngine 在事件回调时实时填充。
+    var tvCapture: Bool = false
     /// 调度中心模式捕获态：true=方向键吞给引擎，用左右切换 Space。
     /// 与 mouseCapture 一样由 TapEngine 在事件回调时实时填充。
     var systemUICapture: Bool = false
@@ -149,6 +152,7 @@ final class MappingEngine: @unchecked Sendable {
                 self.lockedLayer = 0
                 self.invalidateLockedLayerIdleTimer()
                 MouseMode.shared.deactivate()
+                TVControl.shared.deactivate()
             }
             self._resetInputState(suspended ? "遥控暂停" : "遥控恢复")
             self.onSuspendChanged?(suspended)
@@ -343,6 +347,9 @@ final class MappingEngine: @unchecked Sendable {
             }
             return
         }
+        // TV Control 模式：方向/OK/Back 由 AX 语义导航临时接管。优先级在鼠标/系统 UI
+        // 之后、普通映射之前；未激活或其余键返回 false，照常走下面的状态机。
+        if TVControl.shared.handle(key: event.key, isDown: event.isDown) { return }
         if event.key == .ok, okPhysicallyDown != event.isDown {
             okPhysicallyDown = event.isDown
             publishTapRoute()
@@ -414,6 +421,7 @@ final class MappingEngine: @unchecked Sendable {
     private func fireEscapeHatch() {
         overlayHandler = nil
         MouseMode.shared.deactivate()   // 迷路兜底：鼠标模式一并退出
+        TVControl.shared.deactivate()   // 迷路兜底：TV Control 一并退出
         lockedLayer = 0
         invalidateLockedLayerIdleTimer()
         momentaryLayer = nil

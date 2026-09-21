@@ -151,6 +151,7 @@ enum ActionSummary {
             return (dir ?? 1) >= 0 ? "下一个标签页" : "上一个标签页"
         case .focusInput:               return "聚焦输入框"
         case .mouseMode:                return "鼠标模式开关"
+        case .tvControl:                return "TV Control 模式开关"
         case .macro(let steps):         return "宏（\(steps.count) 步）"
         case .overlay(let name):        return overlayDisplay(name)
         }
@@ -178,6 +179,7 @@ enum ActionSummary {
             && describe(.tabJump(dir: -1, index: nil)) == "上一个标签页"
             && describe(.overlay("window_picker")) == "窗口选择器浮层"
             && describe(.layerToggle(2)) == "开关App 控制模式"
+            && describe(.tvControl) == "TV Control 模式开关"
     }
 }
 
@@ -230,6 +232,7 @@ final class AppModel: ObservableObject {
     @Published var voiceActive = false
     @Published var batteryPercent: Int?
     @Published var mouseModeActive = false
+    @Published var tvControlActive = false
     @Published var degraded = false          // tap 失效等故障态
     @Published var levelBars: [Float] = Array(repeating: 0, count: 12)
     /// 暂停遥控（镜像 services.isRemoteSuspended，供菜单栏面板响应式显示）
@@ -286,12 +289,14 @@ final class AppModel: ObservableObject {
             self.config = defaultConfig()
         }
 
-        // 鼠标模式无回调 API，0.5s 轮询 isActive（低频，可接受）。
+        // 鼠标/TV Control 模式无回调 API，0.5s 轮询 isActive（低频，可接受）。
         mousePollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let active = MouseMode.shared.isActive
                 if active != self.mouseModeActive { self.mouseModeActive = active }
+                let tv = TVControl.shared.isActive
+                if tv != self.tvControlActive { self.tvControlActive = tv }
             }
         }
     }
@@ -362,6 +367,28 @@ final class AppModel: ObservableObject {
     func resetVoiceRuleToGlobal(for profile: String) {
         guard profile != "global" else { return }
         config.voiceProfiles?.removeValue(forKey: profile)
+        saveConfig()
+    }
+
+    // MARK: TV Control（AX 语义导航）
+
+    /// 某 profile（bundle id）是否允许进入 TV Control。global 恒为 false——
+    /// 模式按 App 显式开启，未配置的 App 永远走普通映射。
+    func tvControlAllowed(for profile: String) -> Bool {
+        profile != "global" && config.profileOptions?[profile]?.tvControlEnabled == true
+    }
+
+    func setTVControlAllowed(for profile: String, _ on: Bool) {
+        guard profile != "global" else { return }
+        var opts = config.profileOptions ?? [:]
+        if on {
+            var o = opts[profile] ?? ProfileOptions()
+            o.tvControlEnabled = true
+            opts[profile] = o
+        } else {
+            opts.removeValue(forKey: profile)   // 关闭即移除，配置保持干净
+        }
+        config.profileOptions = opts.isEmpty ? nil : opts
         saveConfig()
     }
 

@@ -167,6 +167,8 @@ struct ActionPicker: View {
                 .help("方向键变鼠标移动、OK 变点击，再触发一次退出")
             Button("聚焦输入框") { onChange(.focusInput) }
                 .help("自动把光标放进前台 App 的输入框")
+            Button("TV Control 模式开关") { onChange(.tvControl) }
+                .help("进入/退出 TV Control：方向键在控件间移动、OK 激活、返回退出；仅对场景配置里开启的 App 生效")
             Menu("打开浮层") {
                 ForEach(ActionSummary.overlayNames, id: \.value) { item in
                     Button(item.display) { onChange(.overlay(item.value)) }

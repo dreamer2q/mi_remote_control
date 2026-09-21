@@ -174,6 +174,11 @@ func migrateConfigIfNeeded(_ input: MappingConfig) -> MappingConfig {
         Presets.apply(Presets.feishu, to: &cfg)
         cfg.version = 8
     }
+    if cfg.version < 9 {
+        // v9：TV Control（AX 语义导航）按 App 显式开启。只新增可选 profileOptions、
+        // 不写任何绑定——旧配置升级后行为零变化，未配置的 App 永远走普通映射。
+        cfg.version = 9
+    }
     return cfg
 }
 
@@ -997,6 +1002,7 @@ final class AppServices {
     func applyConfig(_ config: MappingConfig) {
         FocusInput.extraTerminalBundles = Set(config.settings.terminalApps ?? [])
         voiceRuleStore.update(config: config)
+        TVControl.shared.applyConfig(config)
         keyMapper?.engine.setConfig(config)
     }
 

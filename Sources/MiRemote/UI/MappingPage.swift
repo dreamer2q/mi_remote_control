@@ -71,6 +71,9 @@ struct MappingPage: View {
                         .font(.caption)
                         .foregroundStyle(Color.accentColor)
                 }
+                if model.currentProfile != "global" {
+                    tvControlCard
+                }
                 HStack(alignment: .top, spacing: 28) {
                     remotePanel
                     keyEditor
@@ -108,6 +111,21 @@ struct MappingPage: View {
                 Label("识别按键", systemImage: "dot.radiowaves.left.and.right")
             }
             .help("按一下遥控器上的键，识别它是哪个键")
+        }
+    }
+
+    /// TV Control 按 App 显式开启（v9）。开关只改 profileOptions，不动任何按键绑定；
+    /// 未开启的 App 完全走普通映射。
+    private var tvControlCard: some View {
+        SettingsGroup(title: "TV Control（AX 语义导航）") {
+            SettingsRow(icon: "accessibility", iconColor: .indigo,
+                        title: "允许 TV Control 模式",
+                        subtitle: "开启后可用「TV Control 模式开关」动作进入：方向键在本 App 控件间移动焦点、OK 激活、返回退出；需要辅助功能权限") {
+                Toggle("", isOn: Binding(
+                    get: { model.tvControlAllowed(for: model.currentProfile) },
+                    set: { model.setTVControlAllowed(for: model.currentProfile, $0) }))
+                    .labelsHidden()
+            }
         }
     }
 

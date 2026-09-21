@@ -85,6 +85,7 @@ enum Action: Codable, Equatable {
     case tabJump(dir: Int?, index: Int?)          // dir=±1 相对切标签(cmd+shift+[/]) / index=N 直跳(cmd+数字)
     case focusInput                               // 自动聚焦前台 app 输入框（三级兜底）
     case mouseMode                                // toggle 进入/退出鼠标模式
+    case tvControl                                // toggle 进入/退出 TV Control（AX 语义导航）
     case macro(steps: [MacroStep])                // 多步序列
     // M5 v2 心智模型：打开一个 GUI 浮层（window_picker / system_menu / tutorial）。
     // CLI 模式无 GUI，执行时仅记日志。名字用 String 保持向前兼容（新增浮层不改契约）。
@@ -108,6 +109,7 @@ enum Action: Codable, Equatable {
                                              index: try c.decodeIfPresent(Int.self, forKey: .index))
         case "focus_input":  self = .focusInput
         case "mouse_mode":   self = .mouseMode
+        case "tv_control":   self = .tvControl
         case "macro":        self = .macro(steps: try c.decodeIfPresent([MacroStep].self, forKey: .steps) ?? [])
         case "overlay":      self = .overlay(try c.decode(String.self, forKey: .value))
         case "none":         self = .none
@@ -135,6 +137,7 @@ enum Action: Codable, Equatable {
             try c.encodeIfPresent(index, forKey: .index)
         case .focusInput:       try c.encode("focus_input", forKey: .type)
         case .mouseMode:        try c.encode("mouse_mode", forKey: .type)
+        case .tvControl:        try c.encode("tv_control", forKey: .type)
         case .macro(let steps): try c.encode("macro", forKey: .type); try c.encode(steps, forKey: .steps)
         case .overlay(let v):   try c.encode("overlay", forKey: .type); try c.encode(v, forKey: .value)
         case .none:             try c.encode("none", forKey: .type)
@@ -199,8 +202,14 @@ struct VoiceTriggerRule: Codable, Equatable {
     var imeBundlePrefix: String? = "com.bytedance.inputmethod"
 }
 
+/// App profile 的行为选项（v9）。字段全部可省略：旧配置解码不受影响，未配置=关闭。
+struct ProfileOptions: Codable, Equatable {
+    /// 允许进入 TV Control（AX 语义导航）模式。nil=未配置（视为不允许）。
+    var tvControlEnabled: Bool? = nil
+}
+
 struct MappingConfig: Codable {
-    static let currentVersion = 8   // v8 = 飞书聊天/会议合并，TV 键归还控制模式
+    static let currentVersion = 9   // v9 = TV Control（AX 语义导航）：新增可选 profileOptions，不改绑定
     struct Settings: Codable {
         var holdMs: Int = 350
         /// 双击判定窗口。默认配置存在双击绑定（如 Zoom 预设 TV 双击=摄像头），故必须 >0；
@@ -226,6 +235,8 @@ struct MappingConfig: Codable {
     var profiles: [String: [String: KeyBinding]] = [:]
     /// profile 名 → 语音触发规则；缺少某 App 时继承 global。Optional 保证 v1/v2 可直接解码。
     var voiceProfiles: [String: VoiceTriggerRule]? = nil
+    /// profile 名（bundle id）→ 行为选项。Optional：v8 及更早配置无此字段照常解码。
+    var profileOptions: [String: ProfileOptions]? = nil
 }
 
 /// 动作执行器（ActionRunner 实现；MappingEngine 调用）
